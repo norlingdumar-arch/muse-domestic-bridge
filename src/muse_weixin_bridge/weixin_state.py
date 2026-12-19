@@ -21,6 +21,33 @@ class WeixinState(State):
                     'updated': credentials.get('context_updated', 0), 'version': 1})
                 self._put('enabled_at', time.time())
 
+    def _ref_prefix(self, ref):
+        if not isinstance(ref, dict):
+            return ""
+        mi = ref.get("message_item")
+        if isinstance(mi, list):
+            mi = next((x for x in mi if isinstance(x, dict)), {}) or {}
+        if not isinstance(mi, dict):
+            mi = {}
+        raw = ((mi.get("text_item") or {}).get("text") or ref.get("title") or "")
+        if not raw:
+            ref_id = str(mi.get("msg_id") or ref.get("msg_id") or "")
+            if ref_id:
+                row = self.db.execute(
+                    "SELECT text FROM outbox WHERE remote_id=? ORDER BY rowid DESC LIMIT 1",
+                    (ref_id,)).fetchone()
+                if not row:
+                    row = self.db.execute(
+                        "SELECT text FROM inbox WHERE id LIKE ? ORDER BY rowid DESC LIMIT 1",
+                        ("wx:" + ref_id + ":%",)).fetchone()
+                raw = row[0] if row and row[0] else ""
+        raw = str(raw).strip()
+        if not raw:
+            return ""
+        if len(raw) > 500:
+            raw = raw[:500] + "…"
+        return f"[引用：{raw}]\n"
+
     def ingest(self, result, user_id, max_chars=20000):
         # Cursor and every accepted message commit together. Replayed pages
         # cannot re-submit a Muse task; context updates also persist atomically.
@@ -59,6 +86,10 @@ class WeixinState(State):
                         if images:
                             continue
                         text = (item.get('text_item') or {}).get('text')
+                        if isinstance(text, str) and text.strip():
+                            ref = item.get('ref_msg') or msg.get('ref_msg')
+                            if ref:
+                                text = self._ref_prefix(ref) + text
                         if not isinstance(text, str) or not text.strip():
                             continue
                         if text.strip() == '/status':
