@@ -2,10 +2,11 @@
 # Tencent iLink protocol adaptation; Copyright (C) 2026 Tencent.
 # Modified Python implementation; see licenses/openclaw-weixin-MIT.txt.
 from __future__ import annotations
-import base64,hashlib,json,os,secrets,sys,time
+import base64,hashlib,json,os,secrets,sys,threading,time
 from pathlib import Path
 from urllib.parse import urlencode,urlparse
 import requests
+from requests.adapters import HTTPAdapter
 from cryptography.hazmat.primitives.ciphers import Cipher,algorithms,modes
 from cryptography.hazmat.primitives.padding import PKCS7
 
@@ -13,6 +14,28 @@ API='https://ilinkai.weixin.qq.com'
 CDN='https://novac2c.cdn.weixin.qq.com/c2c'
 VERSION='2.4.10'
 LIMIT=200*1024*1024
+
+_THREAD_LOCAL=threading.local()
+
+
+def _get_session():
+    session=getattr(_THREAD_LOCAL,'session',None)
+    if session is None:
+        session=requests.Session()
+        session.trust_env=False
+        adapter=HTTPAdapter(pool_connections=4,pool_maxsize=4)
+        session.mount('https://',adapter)
+        _THREAD_LOCAL.session=session
+    return session
+
+
+def _reset_session():
+    session=getattr(_THREAD_LOCAL,'session',None)
+    if session is not None:
+        _THREAD_LOCAL.session=None
+        try:session.close()
+        except Exception:pass
+
 
 class ProbeError(Exception):
     def __init__(self,kind,code=None):
@@ -50,7 +73,7 @@ def bounded_response(response,limit):
 
 def call(endpoint,body=None,*,token=None,base=API,get=False,timeout=40):
     url=checked_url(base.rstrip('/')+'/'+endpoint.lstrip('/'))
-    session=requests.Session();session.trust_env=False
+    session=_get_session()
     try:
         with session.request('GET' if get else 'POST',url,headers=headers(token,get),
                 json=None if get else body,timeout=(10,timeout),allow_redirects=False,stream=True) as response:
@@ -58,9 +81,11 @@ def call(endpoint,body=None,*,token=None,base=API,get=False,timeout=40):
         for field in ('ret','errcode'):
             if data.get(field) not in (None,0):raise ProbeError('api',data[field])
         return data
-    except requests.RequestException:raise ProbeError('network') from None
-    except (ValueError,TypeError):raise ProbeError('invalid_response') from None
-    finally:session.close()
+    except requests.RequestException:
+        _reset_session()
+        raise ProbeError('network') from None
+    except (ValueError,TypeError):
+        raise ProbeError('invalid_response') from None
 
 def encrypt(data,key):
     padding=PKCS7(128).padder();padded=padding.update(data)+padding.finalize()
@@ -75,4 +100,3 @@ def decrypt(data,encoded_key):
     if len(key)!=16:raise ProbeError('invalid_media_key')
     cipher=Cipher(algorithms.AES(key),modes.ECB()).decryptor();padded=cipher.update(data)+cipher.finalize()
     padding=PKCS7(128).unpadder();return padding.update(padded)+padding.finalize()
-

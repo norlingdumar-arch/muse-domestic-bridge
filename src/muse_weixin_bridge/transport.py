@@ -8,6 +8,7 @@ import base64
 import hashlib
 import secrets
 import re
+import threading
 import time
 from urllib.parse import urlencode
 import requests
@@ -15,6 +16,8 @@ import requests
 from . import protocol as p
 from .config import Secrets
 from .files import MAX_FILE_BYTES, FileError, filename
+
+TYPING_TICKET_TTL = 4 * 3600.0
 
 
 class ChannelError(Exception):
@@ -57,6 +60,8 @@ class WeixinClient:
                 raise ChannelError('credentials_invalid')
         p.checked_url(self.credentials['base_url'])
         self.state = state
+        self._typing_lock = threading.Lock()
+        self._typing_cache: tuple[str, int, float] | None = None
 
     def api(self, endpoint, body, timeout=40):
         try:
@@ -69,6 +74,48 @@ class WeixinClient:
 
     def get_updates(self, cursor):
         return self.api('getupdates', {'get_updates_buf': cursor}, timeout=40)
+
+    def get_typing_ticket(self, chat: str) -> str | None:
+        if chat != self.credentials['user_id']:
+            return None
+        context = self.state.get('weixin_context', {})
+        token = context.get('token')
+        version = int(context.get('version', 0))
+        if not token:
+            return None
+        now = time.monotonic()
+        with self._typing_lock:
+            if self._typing_cache is not None:
+                cached_ticket, cached_version, expires = self._typing_cache
+                if cached_version == version and now < expires:
+                    return cached_ticket
+        try:
+            reply = self.api('getconfig', {'ilink_user_id': chat, 'context_token': token}, timeout=10)
+        except ChannelError:
+            return None
+        ticket = reply.get('typing_ticket')
+        if not isinstance(ticket, str) or not ticket:
+            return None
+        with self._typing_lock:
+            self._typing_cache = (ticket, version, time.monotonic() + TYPING_TICKET_TTL)
+        return ticket
+
+    def send_typing(self, chat: str, *, typing: bool = True) -> bool:
+        ticket = self.get_typing_ticket(chat)
+        if not ticket:
+            return False
+        try:
+            self.api('sendtyping', {
+                'ilink_user_id': chat,
+                'typing_ticket': ticket,
+                'status': 1 if typing else 2,
+            }, timeout=10)
+            return True
+        except ChannelError as error:
+            if error.category == 'api':
+                with self._typing_lock:
+                    self._typing_cache = None
+            return False
 
     def send_item(self, chat, item, request_id):
         if chat != self.credentials['user_id']:
