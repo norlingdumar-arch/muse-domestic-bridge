@@ -24,7 +24,8 @@ class State:
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
             PRAGMA journal_mode=WAL;
-            PRAGMA synchronous=FULL;
+            PRAGMA synchronous=NORMAL;
+            PRAGMA busy_timeout=15000;
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS inbox (
                 id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, text TEXT NOT NULL,
@@ -39,6 +40,9 @@ class State:
                 remote_id TEXT);
             CREATE TABLE IF NOT EXISTS muse_events (
                 id TEXT PRIMARY KEY, seq INTEGER NOT NULL, observed REAL NOT NULL);
+            CREATE INDEX IF NOT EXISTS idx_inbox_state ON inbox(state);
+            CREATE INDEX IF NOT EXISTS idx_outbox_state_next ON outbox(state, next_attempt);
+            CREATE INDEX IF NOT EXISTS idx_outbox_remote_id ON outbox(remote_id);
         """)
         # Additive migration preserves the existing owner, queues and dedup IDs.
         for table in ("inbox", "outbox"):
@@ -48,6 +52,11 @@ class State:
                 if name not in columns:
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
         self.db.commit()
+
+    def checkpoint(self) -> tuple[int, int, int]:
+        with self.lock:
+            row = self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            return (int(row[0]), int(row[1]), int(row[2])) if row else (0, 0, 0)
 
     def close(self):
         with self.lock:
@@ -224,4 +233,3 @@ class State:
             for table in ("inbox", "outbox"):
                 result[table] = {row[0]: row[1] for row in self.db.execute(f"SELECT state,count(*) FROM {table} GROUP BY state")}
             return result
-

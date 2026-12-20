@@ -45,6 +45,12 @@ class Bridge:
         self.files = FileCache(config.data_dir)
         self.file_transfer_lock = threading.Lock()
 
+    def on_incoming_start(self, row: dict) -> None:
+        pass
+
+    def on_incoming_failed(self, row: dict) -> None:
+        pass
+
     def receive(self, message: dict) -> None:
         # Called on the SDK event loop: only a bounded local SQLite transaction.
         if message.get("chat_type") != "p2p":
@@ -76,8 +82,10 @@ class Bridge:
             counts = self.state.counts()
             waiting = counts["inbox"].get("pending", 0)
             unknown = counts["inbox"].get("unknown", 0) + counts["outbox"].get("unknown", 0)
+            with self.health_lock:
+                muse_status = self.health['muse']
             self.state.queue_text("status:" + message_id, chat,
-                f"桥接进程运行中。等待转交：{waiting}；需要核对的投递：{unknown}；Muse 状态：{self.health['muse']}。")
+                f"桥接进程运行中。等待转交：{waiting}；需要核对的投递：{unknown}；Muse 状态：{muse_status}。")
             return
         if len(text) > self.config.max_message_chars:
             self.state.queue_text("oversize:" + message_id, chat, "这条文字太长，请分成几条发送。")
@@ -139,7 +147,8 @@ class Bridge:
                 self.authentication_failed()
                 self.stop_event.wait(60)
             except Exception as error:
-                self.health["muse"] = "正在重新连接"
+                with self.health_lock:
+                    self.health["muse"] = "正在重新连接"
                 LOGGER.warning("muse_watch_interrupted type=%s", type(error).__name__)
                 self.stop_event.wait(10)
 
@@ -151,6 +160,7 @@ class Bridge:
             if row is None:
                 self.stop_event.wait(0.5)
                 continue
+            self.on_incoming_start(row)
             submitting = row['kind'] != 'file'
             data = None
             try:
@@ -198,32 +208,39 @@ class Bridge:
             except FileError as error:
                 self.state.incoming_result(row['id'], 'failed', error.code)
                 self.file_failed('in:' + row['id'], error.code)
+                self.on_incoming_failed(row)
             except FeishuError as error:
                 # Resource reads happen before any Muse submission.
                 self.state.incoming_result(row['id'], 'pending' if error.retryable else 'failed', error.category)
                 if not error.retryable:
                     self.file_failed('in:' + row['id'], error.category)
+                    self.on_incoming_failed(row)
                 self.stop_event.wait(error.retry_after_seconds or 10)
             except AuthExpired:
                 self.state.incoming_result(row["id"], "pending", "authentication_required")
                 self.authentication_failed()
+                self.on_incoming_failed(row)
                 self.stop_event.wait(60)
                 # This error is only raised before a write; a later connection
                 # rereads the private credential file and may safely retry.
             except DeliveryUnknown:
                 self.state.incoming_result(row["id"], "unknown", "delivery_unknown")
+                self.on_incoming_failed(row)
                 self.notify_owner("unknown:" + row["id"],
                     "刚才一条消息的提交结果暂时无法确认。为避免执行两次，我没有自动重发；请在 Muse 主聊天核对。")
             except MuseError as error:
                 retryable = bool(getattr(error, "retryable", False))
                 self.state.incoming_result(row["id"], "pending" if retryable else "failed", "muse_transport_error")
-                if not retryable and row['kind'] == 'file':
-                    self.file_failed('in:' + row['id'], 'muse_transport_error')
+                if not retryable:
+                    if row['kind'] == 'file':
+                        self.file_failed('in:' + row['id'], 'muse_transport_error')
+                    self.on_incoming_failed(row)
                 self.stop_event.wait(10)
             except Exception as error:
                 self.state.incoming_result(row["id"], "unknown" if submitting else "pending", "unexpected_send_error")
                 LOGGER.warning("muse_send_interrupted type=%s", type(error).__name__)
                 if submitting:
+                    self.on_incoming_failed(row)
                     self.notify_owner("unknown:" + row["id"], "一条消息的提交结果需要在 Muse 主聊天核对，未自动重复提交。")
                 else:
                     self.stop_event.wait(10)
@@ -313,4 +330,3 @@ class Bridge:
         deadline = time.monotonic() + 8
         for thread in self.threads:
             thread.join(timeout=max(0, deadline - time.monotonic()))
-

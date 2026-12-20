@@ -17,6 +17,7 @@ from .weixin_state import WeixinState
 def main():
     os.umask(0o077)
     logging.basicConfig(level=logging.WARNING, format='%(asctime)s %(levelname)s %(message)s')
+    logging.getLogger('muse_weixin_bridge').setLevel(logging.INFO)
     config = Config.load(sys.argv[1] if len(sys.argv) > 1 else '/etc/muse-weixin-bridge/config.json')
     import fcntl
     config.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)

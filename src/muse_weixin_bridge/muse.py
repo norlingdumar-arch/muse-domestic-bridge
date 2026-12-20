@@ -5,11 +5,13 @@
 """Muse's existing main chat, with bounded I/O and no credential files.
 
 ``watch`` emits completed assistant messages, including proactive messages. It
-also re-reads the latest 500 history records every 15 seconds. The application
-must establish its startup baseline and durably deduplicate/filter these events;
-starting this watcher must not itself authorize forwarding old conversations.
-History's ``after_seq`` is a local filter, not an undocumented server cursor.
-An outage exceeding the requested history window requires explicit recovery.
+also re-reads recent history periodically as a catch-up safety net (full 500
+records on startup/reconnect, bounded 100 records every 90s while the live
+stream is healthy). The application must establish its startup baseline and
+durably deduplicate/filter these events; starting this watcher must not itself
+authorize forwarding old conversations. History's ``after_seq`` is a local
+filter, not an undocumented server cursor. An outage exceeding the requested
+history window requires explicit recovery.
 """
 from __future__ import annotations
 
@@ -18,6 +20,7 @@ import base64
 from collections.abc import Callable
 import hashlib
 import json
+import logging
 import os
 import queue
 import re
@@ -44,11 +47,18 @@ from muse_cli.gateway import (
     ServiceRequest, ServiceResponse, ServiceFrame,
 )
 
+LOGGER = logging.getLogger(__name__)
+
 CONNECT_TIMEOUT = 20.0
 CALL_TIMEOUT = 30.0
 RECEIVE_TIMEOUT = 45.0
 HISTORY_POLL_SECONDS = 15.0
+HISTORY_POLL_LIVE_SECONDS = 90.0
+HISTORY_POLL_LIVE_LIMIT = 100
 HISTORY_WINDOW = 500
+VM_ID_CACHE_TTL = 900.0
+ACCESS_TOKEN_CACHE_TTL = 300.0
+WAKE_RETRY_DELAYS = (2.0, 4.0, 6.0, 8.0, None)
 MAX_FRAME_BYTES = 4 * 1024 * 1024
 MAX_EVENT_BYTES = 1024 * 1024
 MAX_TEXT_BYTES = 1024 * 1024
@@ -85,6 +95,33 @@ class _Stop:
 
     def is_set(self) -> bool:
         return any(event.is_set() for event in self.events)
+
+
+def _sleep_cancellable(seconds: float, stop: _Stop) -> None:
+    deadline = time.monotonic() + seconds
+    while True:
+        if stop.is_set():
+            raise _Cancelled()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.2, remaining))
+
+
+def _wake_vm(cookie: str, access_token: str, vm_id: str) -> bool:
+    try:
+        from curl_cffi import requests as _rq
+        from muse_cli.gateway import _hatch_headers as _mw_hatch_headers
+        resp = _rq.post(
+            "https://muse.ai/api/hatch/vm/wake",
+            headers=_mw_hatch_headers(cookie, access_token),
+            json={"vm_id": vm_id, "retry_count": 0},
+            impersonate="chrome",
+            timeout=15,
+        )
+        return 200 <= getattr(resp, "status_code", 0) < 300
+    except Exception:
+        return False
 
 
 def _safe_error(error: Exception, phase: str) -> MuseError:
@@ -128,8 +165,9 @@ class _BoundedWebSocket(WebSocket):
         if time.monotonic() >= deadline:
             raise TimeoutError("Muse websocket I/O deadline reached")
 
-    def recv(self) -> tuple[bytes, int]:
-        deadline = self.deadline or time.monotonic() + RECEIVE_TIMEOUT
+    def recv(self, *, timeout: float | None = None) -> tuple[bytes, int]:
+        default_timeout = RECEIVE_TIMEOUT if timeout is None else timeout
+        deadline = self.deadline or (time.monotonic() + default_timeout)
         descriptor = self.curl.getinfo(CurlInfo.ACTIVESOCKET)
         chunks: list[bytes] = []
         total = 0
@@ -153,8 +191,9 @@ class _BoundedWebSocket(WebSocket):
             if frame.bytesleft == 0 and not frame.flags & CurlWsFlag.CONT:
                 return b"".join(chunks), int(frame.flags)
 
-    def send(self, payload: str | bytes, flags: int = CurlWsFlag.BINARY) -> int:
-        deadline = self.deadline or time.monotonic() + CALL_TIMEOUT
+    def send(self, payload: str | bytes, flags: int = CurlWsFlag.BINARY, *, timeout: float | None = None) -> int:
+        default_timeout = CALL_TIMEOUT if timeout is None else timeout
+        deadline = self.deadline or (time.monotonic() + default_timeout)
         if isinstance(payload, str):
             payload = payload.encode()
         descriptor = self.curl.getinfo(CurlInfo.ACTIVESOCKET)
@@ -178,27 +217,48 @@ class _BoundedGateway(Gateway):
     continue to use the installed muse-cli implementation.
     """
 
-    def __init__(self, cookie: str, stop: _Stop):
+    def __init__(self, cookie: str, stop: _Stop, *, vm_id: str | None = None,
+                 access_token: str | None = None, hatch_token: str | None = None):
         self.ws: _BoundedWebSocket | None = None
         try:
             if stop.is_set():
                 raise _Cancelled()
-            self.vm_id = fetch_session_info(cookie)["vm_id"]
+            self.vm_id = vm_id or fetch_session_info(cookie)["vm_id"]
             if stop.is_set():
                 raise _Cancelled()
-            access_token = fetch_access_token(cookie)
+            if not access_token:
+                access_token = fetch_access_token(cookie)
             if stop.is_set():
                 raise _Cancelled()
-            hatch_token = fetch_hatch_token(cookie, access_token, self.vm_id)
+            if not hatch_token:
+                hatch_token = fetch_hatch_token(cookie, access_token, self.vm_id)
             if stop.is_set():
                 raise _Cancelled()
             address = (f"wss://{GATEWAY_HOST}/v1/noise?vm_id={quote(self.vm_id, safe='')}"
                        f"&auth_token={quote(hatch_token, safe='')}")
-            self.ws = _BoundedWebSocket(stop)
-            # Preserve upstream's explicit TLS verification. Do not follow a
-            # redirect carrying a token-bearing gateway URL to another host.
-            self.ws.connect(address, impersonate="chrome", timeout=CONNECT_TIMEOUT,
-                            verify=True, allow_redirects=False)
+            woke_count = 0
+            for attempt, delay in enumerate(WAKE_RETRY_DELAYS):
+                self.ws = _BoundedWebSocket(stop)
+                try:
+                    # Preserve upstream's explicit TLS verification. Do not follow a
+                    # redirect carrying a token-bearing gateway URL to another host.
+                    self.ws.connect(address, impersonate="chrome", timeout=CONNECT_TIMEOUT,
+                                    verify=True, allow_redirects=False)
+                    break
+                except CurlError as error:
+                    message = str(error)
+                    if delay is not None and any(f": {code}" in message for code in (502, 503, 504)):
+                        try:
+                            self.ws.close()
+                        except Exception:
+                            pass
+                        if woke_count == 0 or attempt == 2:
+                            woke_count += 1
+                            ok = _wake_vm(cookie, access_token, self.vm_id)
+                            LOGGER.info("muse_vm_waking attempt=%d wake_ok=%s wait=%.1fs", attempt + 1, ok, delay)
+                        _sleep_cancellable(delay, stop)
+                        continue
+                    raise
             self.ws.deadline = time.monotonic() + CONNECT_TIMEOUT
             noise = NoiseConnection.from_name(b"Noise_XX_25519_AESGCM_SHA256")
             noise.set_as_initiator()
@@ -403,19 +463,99 @@ class MainChatClient:
         self.cookie_provider = cookie_provider
         self.on_event = on_event
         self._send_lock = threading.Lock()
+        self._auth_lock = threading.Lock()
+        self._auth_cache: dict[str, Any] = {}
         self._node_id = "weixin-bridge-" + secrets.token_hex(8)
         self._submissions: OrderedDict[str, dict | None] = OrderedDict()
 
+    def invalidate_auth_cache(self, *, keep_last_vm_id: bool = True) -> None:
+        with self._auth_lock:
+            last_vm_id = self._auth_cache.get("last_vm_id") if keep_last_vm_id else None
+            self._auth_cache = {"last_vm_id": last_vm_id} if last_vm_id else {}
+
+    def _resolve_auth(self, cookie: str, stop: _Stop, *, force_refresh: bool = False) -> tuple[str, str, bool]:
+        cookie_hash = hashlib.sha256(cookie.encode("utf-8")).digest()
+        now = time.monotonic()
+        with self._auth_lock:
+            if self._auth_cache.get("cookie_hash") != cookie_hash:
+                self._auth_cache = {"cookie_hash": cookie_hash}
+            vm_id = None if force_refresh else (
+                self._auth_cache.get("vm_id") if now < self._auth_cache.get("vm_id_exp", 0.0) else None
+            )
+            access_token = None if force_refresh else (
+                self._auth_cache.get("access_token") if now < self._auth_cache.get("access_token_exp", 0.0) else None
+            )
+            last_vm_id = self._auth_cache.get("last_vm_id")
+        used_cache = (vm_id is not None) or (access_token is not None)
+        if stop.is_set():
+            raise _Cancelled()
+        if access_token is None:
+            access_token = fetch_access_token(cookie)
+        if stop.is_set():
+            raise _Cancelled()
+        if vm_id is None:
+            try:
+                vm_id = fetch_session_info(cookie)["vm_id"]
+            except _UpstreamGatewayError as error:
+                if error.status == -1 and last_vm_id:
+                    ok = _wake_vm(cookie, access_token, last_vm_id)
+                    LOGGER.info("muse_vm_waking_from_unavailable wake_ok=%s", ok)
+                    _sleep_cancellable(4.0, stop)
+                    vm_id = fetch_session_info(cookie)["vm_id"]
+                else:
+                    raise
+        now = time.monotonic()
+        with self._auth_lock:
+            if self._auth_cache.get("cookie_hash") == cookie_hash:
+                self._auth_cache.update(
+                    vm_id=vm_id,
+                    last_vm_id=vm_id,
+                    vm_id_exp=now + VM_ID_CACHE_TTL,
+                    access_token=access_token,
+                    access_token_exp=now + ACCESS_TOKEN_CACHE_TTL,
+                )
+        return vm_id, access_token, used_cache
+
+    def wake(self, stop_event=None) -> bool:
+        """Explicitly send a VM wake request using cached or freshly fetched session info."""
+        stop = _Stop(stop_event)
+        cookie = self.cookie_provider()
+        if not isinstance(cookie, str) or not cookie.strip():
+            raise AuthExpired("credentials_missing", "wake", retryable=False)
+        with self._auth_lock:
+            last_vm_id = self._auth_cache.get("last_vm_id")
+        try:
+            vm_id, access_token, _ = self._resolve_auth(cookie, stop)
+        except _UpstreamGatewayError:
+            if not last_vm_id:
+                raise
+            access_token = fetch_access_token(cookie)
+            vm_id = last_vm_id
+        return _wake_vm(cookie, access_token, vm_id)
+
     def _connect(self, stop_event=None) -> Gateway:
+        stop = _Stop(stop_event)
         try:
             cookie = self.cookie_provider()
             if not isinstance(cookie, str) or not cookie.strip():
                 raise AuthExpired("credentials_missing", "connect", retryable=False)
-            return _BoundedGateway(cookie, _Stop(stop_event))
+            vm_id, access_token, used_cache = self._resolve_auth(cookie, stop)
+            try:
+                return _BoundedGateway(cookie, stop, vm_id=vm_id, access_token=access_token)
+            except (_UpstreamAuthError, _UpstreamGatewayError, CurlError):
+                if not used_cache or stop.is_set():
+                    raise
+                LOGGER.info("muse_auth_cache_retry")
+                self.invalidate_auth_cache(keep_last_vm_id=True)
+                vm_id, access_token, _ = self._resolve_auth(cookie, stop, force_refresh=True)
+                return _BoundedGateway(cookie, stop, vm_id=vm_id, access_token=access_token)
         except _Cancelled:
             raise
         except Exception as error:
-            raise _safe_error(error, "connect") from None
+            safe = _safe_error(error, "connect")
+            if isinstance(safe, AuthExpired):
+                self.invalidate_auth_cache(keep_last_vm_id=True)
+            raise safe from None
 
     def send_text(self, text: str, request_id: str) -> dict:
         if not isinstance(text, str) or not text.strip():
@@ -718,6 +858,7 @@ class MainChatClient:
         reader: threading.Thread | None = None
         seen: OrderedDict[tuple[Any, ...], None] = OrderedDict()
         next_connect = next_poll = 0.0
+        need_full_history = True
         backoff = 1.0
 
         def emit(row: dict) -> None:
@@ -755,6 +896,9 @@ class MainChatClient:
                         reader = threading.Thread(target=self._stream, args=(gateway, stop, output), daemon=True,
                                                   name="muse-main-chat-reader")
                         reader.start()
+                        LOGGER.info("muse_stream_connected")
+                        need_full_history = True
+                        next_poll = 0.0
                 try:
                     item = output.get(timeout=0.25)
                 except queue.Empty:
@@ -764,19 +908,24 @@ class MainChatClient:
                 if isinstance(item, MuseError):
                     if not item.retryable:
                         raise item
+                    LOGGER.info("muse_stream_reconnecting code=%s backoff=%.1fs", item.code, backoff)
                     connection_stop.set()
                     if reader is not None:
                         reader.join(timeout=1)
                     reader = None
+                    need_full_history = True
                     next_connect = time.monotonic() + backoff
                     backoff = min(30.0, backoff * 2)
                 elif isinstance(item, dict):
                     emit(item)
                     backoff = 1.0
                 if not stop_event.is_set() and time.monotonic() >= next_poll:
+                    stream_healthy = reader is not None and reader.is_alive()
+                    poll_limit = HISTORY_WINDOW if (need_full_history or not stream_healthy) else HISTORY_POLL_LIVE_LIMIT
                     try:
-                        for row in self._history(0, HISTORY_WINDOW, stop_event):
+                        for row in self._history(0, poll_limit, stop_event):
                             emit(row)
+                        need_full_history = False
                     except _Cancelled:
                         break
                     except AuthExpired:
@@ -784,7 +933,8 @@ class MainChatClient:
                     except MuseError as error:
                         if not error.retryable:
                             raise
-                    next_poll = time.monotonic() + HISTORY_POLL_SECONDS
+                    interval = HISTORY_POLL_LIVE_SECONDS if stream_healthy else HISTORY_POLL_SECONDS
+                    next_poll = time.monotonic() + interval
         finally:
             connection_stop.set()
             if reader is not None:
